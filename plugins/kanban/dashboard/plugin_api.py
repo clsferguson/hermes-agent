@@ -1289,6 +1289,66 @@ def unsubscribe_home(task_id: str, platform: str, board: Optional[str] = Query(N
         return {"ok": True, "task_id": task_id, "home_channel": home}
 
 
+_NOTIFY_SUBS_CAP = 50
+
+
+def _home_channel_keys() -> tuple[set[tuple[str, str, str]], bool]:
+    """Configured-home keys ``(platform, chat_id, thread_id)`` for ``matches_home``
+    comparisons, plus whether the gateway config was readable at all — ``False``
+    marks the answer ``info_partial`` instead of silently reporting every sub as
+    not-home (``_configured_home_channels`` degrades its whole list to ``[]``)."""
+    try:
+        from gateway.config import load_gateway_config
+        gw_cfg = load_gateway_config()
+    except Exception:  # health: allow BLE001 -- degradation boundary: an unreadable gateway config must mark info_partial, never 500 the route
+        return set(), False
+    return {(p.value, str(pc.home_channel.chat_id), str(pc.home_channel.thread_id or ""))
+            for p, pc in gw_cfg.platforms.items() if pc and pc.home_channel}, True
+
+
+def _redacted_notify_sub(sub: dict, home_keys: set) -> dict:
+    """One subscription row reduced to verification metadata: no chat/thread/user
+    ids or metadata VALUES cross the wire (keys only); missing ownership/type
+    metadata reports ``partial`` rather than a fabricated ``"dm"``/default."""
+    profile = sub.get("notifier_profile") or None
+    chat_type = sub.get("chat_type") or None
+    return {
+        "platform": str(sub.get("platform") or ""),
+        "delivery_mode": sub.get("delivery_mode") or None,
+        "chat_type": chat_type,
+        "notifier_profile": profile,
+        "matches_home": (str(sub.get("platform") or ""), str(sub.get("chat_id") or ""),
+                         str(sub.get("thread_id") or "")) in home_keys,
+        "has_thread": bool(sub.get("thread_id")),
+        "has_user_id": bool(sub.get("user_id") or sub.get("user_id_alt")),
+        "metadata_keys": sorted(str(k) for k in (sub.get("delivery_metadata") or {})),
+        "created_at": sub.get("created_at"),
+        "partial": not (profile and chat_type),
+    }
+
+
+@router.get("/tasks/{task_id}/notify-subs")
+def list_task_notify_subs(task_id: str, board: Optional[str] = Query(None)):
+    """Every notification subscription for *task_id* — platform, delivery mode,
+    owner, chat type and home match, with destination ids redacted — the read-only
+    verification companion to the home-subscribe trio. 404 when the task is
+    missing on the resolved board; ``count: 0`` + empty list when it has no subs.
+    """
+    with _board_conn(board) as (board, conn):
+        _require_task(conn, task_id)
+        subs = kbn.list_notify_subs(conn, task_id)
+    home_keys, homes_ok = _home_channel_keys()
+    subs.sort(key=lambda s: (str(s.get("platform") or ""), int(s.get("created_at") or 0),
+                             str(s.get("chat_id") or ""), str(s.get("thread_id") or "")))
+    rows = [_redacted_notify_sub(s, home_keys) for s in subs[:_NOTIFY_SUBS_CAP]]
+    return {
+        "task_id": task_id, "board": board, "count": len(rows),
+        "truncated": len(subs) > _NOTIFY_SUBS_CAP,
+        "info_partial": not homes_ok or any(r["partial"] for r in rows),
+        "subscriptions": rows,
+    }
+
+
 # --- Stats / assignees / worker log / dispatch / model options ---------------
 
 @router.get("/stats")
